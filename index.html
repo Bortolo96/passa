@@ -45,6 +45,16 @@ button:active,.scegli:active{transform:scale(.985)}
 #salva{background:var(--chiaro);color:var(--nero);position:sticky;bottom:calc(14px + env(safe-area-inset-bottom));box-shadow:0 8px 28px #0007}
 #nota{margin-top:auto;padding-top:22px;font-size:.88rem;margin-bottom:0}
 .errore{color:var(--err)}
+#reti{background:none;color:var(--tenue);font-weight:500;font-size:.92rem;padding:12px;margin-top:6px;text-decoration:underline;text-underline-offset:3px}
+dialog{border:0;border-radius:20px;padding:24px;width:min(92vw,460px);background:var(--chiaro);color:var(--nero)}
+dialog::backdrop{background:#04201acc}
+dialog h2{margin:0 0 8px;font-size:1.4rem;letter-spacing:-.02em}
+dialog p{color:#3d5a52;font-size:.95rem;margin:0 0 14px}
+dialog label{display:block;font-size:.9rem;font-weight:600;margin-bottom:12px}
+dialog input{font:inherit;font-weight:400;width:100%;margin-top:4px;padding:12px;border:1px solid #9db8af;border-radius:10px;background:#fff;color:var(--nero)}
+dialog button{margin-top:8px;padding:13px}
+dialog button.p{background:var(--giallo);color:var(--nero)}
+dialog .errore{color:#a3260b}
 @media(prefers-reduced-motion:no-preference){.barra i{transition:transform .25s linear}}
 </style>
 </head>
@@ -61,6 +71,19 @@ button:active,.scegli:active{transform:scale(.985)}
 <ul id="lista"></ul>
 <button id="salva" hidden></button>
 <p id="nota"></p>
+<button id="reti"></button>
+<dialog id="dlg"><form id="fturn">
+  <h2>Reti diverse</h2>
+  <p>Quando i due dispositivi non riescono a collegarsi direttamente, per esempio entrambi con rete dati, i file passano cifrati da un server intermedio. Basta impostarlo su uno dei due. I dati restano in questo browser.</p>
+  <label>Server<input name="s" required placeholder="nome.del.server:3478" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+  <label>Nome utente<input name="u" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+  <label>Password<input name="p" required type="password" autocomplete="off"></label>
+  <p id="esito" role="status"></p>
+  <button class="p" id="prova">Prova e salva</button>
+  <button type="button" id="copia">Imposta anche l’altro dispositivo</button>
+  <button type="button" id="togli">Rimuovi</button>
+  <button type="button" id="chiudi">Chiudi</button>
+</form></dialog>
 <script>
 // Cifratura e ricomposizione, usate sia da chi invia sia da chi riceve.
 'use strict';
@@ -220,6 +243,24 @@ const $ = id => document.getElementById(id);
 // Servono solo a far incontrare i due telefoni: ricevono messaggi cifrati, mai i file.
 const RELE = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
 const ICE = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+// Server intermedio facoltativo (TURN): il browser lo usa solo se il collegamento diretto non riesce
+let turn = null;
+try { turn = JSON.parse(localStorage.turn || 'null'); } catch { }
+const voceTurn = t => ({ urls: [`turn:${t.s}?transport=udp`, `turn:${t.s}?transport=tcp`], username: t.u, credential: t.p });
+const turnValido = t => !!t && [t.s, t.u, t.p].every(x => typeof x === 'string' && x && x.length < 300) && /^[a-z0-9.-]+:\d{2,5}$/i.test(t.s);
+async function provaTurn(t) {
+  const p = new RTCPeerConnection({ iceServers: [voceTurn(t)], iceTransportPolicy: 'relay' });
+  try {
+    let rifiuto = false;
+    const esito = new Promise(r => {
+      p.onicecandidate = e => e.candidate && r('ok');
+      p.onicecandidateerror = e => { if (e.errorCode === 401 || e.errorCode === 403) rifiuto = true; };
+      p.onicegatheringstatechange = () => p.iceGatheringState === 'complete' && r('');
+    });
+    p.createDataChannel('x'); await p.setLocalDescription(await p.createOffer());
+    return await Promise.race([esito, attendi(12000)]) || (rifiuto ? 'Nome utente o password non accettati.' : 'Il server non risponde da questa rete.');
+  } finally { p.close(); }
+}
 const caso = n => b64u(crypto.getRandomValues(new Uint8Array(n)));
 const attendi = ms => new Promise(r => setTimeout(r, ms));
 
@@ -307,7 +348,7 @@ async function offri(a) {
 }
 function nuova(s, a) {
   pc?.close();
-  const p = pc = new RTCPeerConnection({ iceServers: ICE });
+  const p = pc = new RTCPeerConnection({ iceServers: turnValido(turn) ? [...ICE, voceTurn(turn)] : ICE });
   sid = s; altro = a; nato = Date.now();
   p.onconnectionstatechange = () => {
     if (p !== pc) return;
@@ -316,18 +357,30 @@ function nuova(s, a) {
   };
   return p;
 }
-const raccolti = p => p.iceGatheringState === 'complete' ? 0 : Promise.race([attendi(2500),
+const raccolti = p => p.iceGatheringState === 'complete' ? 0 : Promise.race([attendi(turn ? 4500 : 2500),
   new Promise(r => p.addEventListener('icegatheringstatechange', () => p.iceGatheringState === 'complete' && r()))]);
 function aggancia(c, p) {
   c.binaryType = 'arraybuffer'; c.bufferedAmountLowThreshold = 2 << 20;
   c.onopen = () => {
     if (p !== pc) return;
-    ch = c; pronto = true; occupato = 0; corrente = null;
+    ch = c; pronto = true; occupato = 0; corrente = null; passaggio = false; guardaVia(p);
     c.send(JSON.stringify({ t: 'ciao', ho: Object.fromEntries([...entrati.values()].map(f => [f.id, f.file ? -1 : f.byte])) }));
     mostra();
   };
   c.onmessage = e => { if (c === ch) ricevi(e.data, c); };
   c.onclose = () => c === ch && perso(c);
+}
+let passaggio = false;
+async function guardaVia(p) {  // diretto o tramite server intermedio? La strada puo' cambiare nei primi secondi
+  for (const s of [300, 3000, 10000]) {
+    await attendi(s);
+    if (p !== pc) return;
+    const st = await p.getStats().catch(() => null); if (!st) return;
+    let c; st.forEach(r => { if (r.type === 'transport' && r.selectedCandidatePairId) c = st.get(r.selectedCandidatePairId); });
+    if (!c) st.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') c = r; });
+    if (c) passaggio = [c.localCandidateId, c.remoteCandidateId].some(i => st.get(i)?.candidateType === 'relay');
+    mostra();
+  }
 }
 function perso(c) {
   if (c !== ch) return;
@@ -393,6 +446,10 @@ function ricevi(d, c) {
     c.send(JSON.stringify({ t: 'ok', id: f.id }));
   } else if (m.t === 'ok') { const f = usciti.find(x => x.id === m.id); if (f) f.ok = true; }
   else if (m.t === 'annulla') { entrati.delete(m.id); corrente = null; }
+  else if (m.t === 'turn' && turnValido(m.v)) setTimeout(() => {
+    if (!confirm(`L’altro dispositivo vuole impostare qui il server per le reti diverse (${m.v.s}). Accetta solo se è tuo. Confermi?`)) return;
+    turn = { s: m.v.s, u: m.v.u, p: m.v.p }; localStorage.turn = JSON.stringify(turn); mostra();
+  });
   mostra();
 }
 function compatta(f) { f.pezzi = [new Blob(f.pezzi)]; f.sciolti = 0; }
@@ -417,6 +474,31 @@ async function salva(lista) {
 $('salva').onclick = () => salva([...entrati.values()].filter(f => f.file && !f.salvato));
 $('link').onclick = async () => {
   try { if (navigator.share) await navigator.share({ title: 'Passa', url: indirizzo }); else { await navigator.clipboard.writeText(indirizzo); $('link').textContent = 'Link copiato'; setTimeout(() => $('link').textContent = 'Manda il link', 1800); } } catch { }
+};
+
+// ---- Reti diverse
+const fturn = $('fturn');
+const dilla = (t, male) => { $('esito').textContent = t; $('esito').className = male ? 'errore' : ''; };
+$('reti').onclick = () => {
+  for (const k of 'sup') fturn[k].value = turn?.[k] || '';
+  $('togli').hidden = !turn; $('copia').hidden = !turn || !pronto; dilla(''); $('dlg').showModal();
+};
+$('chiudi').onclick = () => $('dlg').close();
+$('togli').onclick = () => { turn = null; delete localStorage.turn; $('dlg').close(); mostra(); };
+$('copia').onclick = () => { if (pronto) { ch.send(JSON.stringify({ t: 'turn', v: turn })); dilla('Inviato: conferma sull’altro dispositivo.'); } };
+fturn.onsubmit = async e => {
+  e.preventDefault();
+  const t = { s: fturn.s.value.trim().replace(/^turns?:/i, '').replace(/\?.*$/, ''), u: fturn.u.value.trim(), p: fturn.p.value.trim() };
+  if (!/:\d+$/.test(t.s)) t.s += ':3478';
+  if (!turnValido(t)) return dilla('Controlla il nome del server.', true);
+  $('prova').disabled = true; dilla('Provo il server…');
+  const r = await provaTurn(t).catch(() => 'Dati non validi.');
+  $('prova').disabled = false;
+  if (r !== 'ok') return dilla(r, true);
+  turn = t; localStorage.turn = JSON.stringify(t);
+  dilla('Funziona. Salvato in questo browser.'); $('togli').hidden = false; $('copia').hidden = !pronto;
+  if (!pronto) { pc?.close(); pc = null; sid = ''; saluta(); }
+  mostra();
 };
 
 // ---- Interfaccia
@@ -447,16 +529,18 @@ function mostra() {
   $('qr').hidden = $('link').hidden = pronto || ospite;
   $('pillola').textContent = pronto ? (attivi.length && vel > 1e4 ? peso(vel) + '/s' : 'Collegati') : navigator.onLine ? 'In attesa' : 'Senza rete';
   const tardi = Date.now() - cercoDa > 25000;
-  $('titolo').textContent = pronto ? (attivi.length ? 'Trasferimento in corso' : 'Siete collegati') : ospite ? 'Mi collego…' : qui ? 'Inquadra con l’altro telefono' : 'In attesa dell’altro telefono';
+  $('titolo').textContent = pronto ? (attivi.length ? 'Trasferimento in corso' : 'Siete collegati') : ospite ? 'Mi collego…' : qui ? 'Inquadra con l’altro telefono' : 'In attesa dell’altro dispositivo';
   $('testo').className = !pronto && (occupato || (ospite && tardi)) ? 'errore' : '';
   $('testo').textContent = pronto ? 'Scegliete i file da uno qualsiasi dei due.'
     : occupato && Date.now() - occupato < 15000 ? 'Questo collegamento è già usato da un altro dispositivo.'
-    : ospite ? (tardi ? 'Non trovo l’altro telefono. Tieni aperta la pagina su entrambi e, se puoi, usa lo stesso Wi-Fi.' : 'Tieni aperta la pagina anche sull’altro telefono.')
-    : 'Basta la fotocamera: si apre questa pagina e i due telefoni si collegano.';
+    : ospite ? (tardi ? (turn ? 'Non trovo l’altro dispositivo. Tieni aperta la pagina su entrambi.' : 'Non riesco a collegarmi. Tieni aperta la pagina su entrambi. Se siete su reti diverse, uno dei due deve impostare Reti diverse, qui sotto.') : 'Tieni aperta la pagina anche sull’altro dispositivo.')
+    : 'Basta la fotocamera: si apre questa pagina e i dispositivi si collegano. Da un PC usa Manda il link.';
   $('etichetta').textContent = pronto ? 'Scegli i file' : 'Prepara i file da inviare';
   const da = [...entrati.values()].filter(f => f.file && !f.salvato);
   $('salva').hidden = da.length < 2; $('salva').textContent = `Salva tutti (${da.length})`;
-  $('nota').textContent = attivi.length && pronto ? 'Tieni lo schermo acceso su entrambi fino alla fine.' : 'I file passano direttamente da un telefono all’altro, cifrati. Nessun server li riceve.';
+  $('nota').textContent = attivi.length && pronto ? 'Tieni lo schermo acceso su entrambi fino alla fine.' : pronto && passaggio ? 'Reti diverse: i file passano cifrati da un server intermedio, che non può leggerli.'
+    : pronto ? 'I file passano direttamente da un dispositivo all’altro, cifrati.' : 'I file viaggiano cifrati da un dispositivo all’altro.';
+  $('reti').textContent = turn ? 'Reti diverse: attivo' : 'Reti diverse: non impostato';
   veglia(pronto && attivi.length > 0);
 }
 let chiedo = false;
