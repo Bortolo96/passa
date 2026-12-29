@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Album condiviso</title>
+<style>
+:root{color-scheme:dark;--fondo:#0e1815;--piano:#1b2925;--testo:#eef5f1;--tenue:#9db5ac;--acc:#ffc247;--err:#ff9b85}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--fondo);color:var(--testo);font:16px/1.5 system-ui,sans-serif}
+header{padding:clamp(34px,8vw,84px) 20px 24px;max-width:1400px;margin:auto}
+h1{font-size:clamp(2.3rem,8vw,5rem);line-height:1;margin:0 0 14px;font-weight:750;letter-spacing:-.035em;text-wrap:balance;overflow-wrap:anywhere}
+p{margin:0;color:var(--tenue)}
+main{max-width:1400px;margin:auto;padding:0 20px 130px}
+#griglia{--h:clamp(120px,22vw,250px);display:flex;flex-wrap:wrap;gap:6px}
+#griglia::after{content:"";flex:9999 1 0}
+.foto{--r:1;position:relative;flex:var(--r) 1 calc(var(--r)*var(--h));aspect-ratio:var(--r);max-height:calc(var(--h)*1.6);background:var(--piano);overflow:hidden;border-radius:3px}
+.foto>button{all:unset;cursor:pointer;display:grid;place-items:center;width:100%;height:100%;text-align:center}
+.foto>button:focus-visible{outline:3px solid var(--acc);outline-offset:-3px}
+.foto img{width:100%;height:100%;object-fit:cover;display:block}
+.foto span{padding:12px;font-size:.8rem;color:var(--tenue);overflow-wrap:anywhere}
+.foto label{position:absolute;top:0;right:0;padding:10px;cursor:pointer}
+input[type=checkbox]{width:22px;height:22px;accent-color:var(--acc);margin:0;display:block}
+.foto:has(:checked){outline:3px solid var(--acc);outline-offset:-3px}
+#barra{position:fixed;bottom:0;left:0;right:0;background:var(--piano);padding:12px 20px calc(12px + env(safe-area-inset-bottom));display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#stato{flex:1 1 180px;min-width:0;font-size:.92rem;overflow-wrap:anywhere}
+.b{font:inherit;font-weight:600;border:0;border-radius:10px;padding:11px 18px;background:var(--acc);color:#231a00;cursor:pointer}
+.b.s{background:#2d423b;color:var(--testo)}
+.b:disabled{opacity:.5;cursor:default}
+.b:focus-visible,input:focus-visible{outline:3px solid #fff;outline-offset:2px}
+progress{width:100%;height:5px;display:block;accent-color:var(--acc)}
+.errore{color:var(--err)}
+form{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
+input[type=password]{font:inherit;padding:10px;border-radius:6px;border:1px solid #666;background:var(--piano);color:var(--testo)}
+dialog{border:0;padding:0;margin:0;width:100vw;height:100dvh;max-width:none;max-height:none;background:#111}
+dialog[open]{display:grid;grid-template-rows:1fr auto}
+#vista{min-height:0;display:grid;place-items:center;overflow:hidden}
+#vista img,#vista video{max-width:100%;max-height:100%;min-height:0;object-fit:contain}
+#sotto{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--piano)}
+#didascalia{flex:1 1 160px;font-size:.9rem;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="titolo">Apro l’album…</h1>
+  <p id="info"></p>
+  <form id="fpass" hidden><input type="password" id="pass" aria-label="Password" placeholder="Password" autocomplete="off"><button class="b">Apri</button></form>
+</header>
+<main><div id="griglia"></div></main>
+<div id="barra" hidden>
+  <div id="stato" role="status"></div>
+  <button class="b s" id="tutte">Seleziona tutte</button>
+  <button class="b" id="scarica">Scarica</button>
+</div>
+<dialog id="visore" aria-label="Foto">
+  <div id="vista"></div>
+  <div id="sotto"><div id="didascalia"></div>
+    <button class="b s" id="prec">Precedente</button><button class="b s" id="succ">Successiva</button>
+    <button class="b" id="salva1">Scarica originale</button><button class="b s" id="chiudi">Chiudi</button></div>
+</dialog>
+<script>
+// Cifratura e ricomposizione, usate sia da chi invia sia da chi riceve.
+'use strict';
+const PEZZO = 4 * 1024 * 1024;   // byte in chiaro per blocco
+const EXTRA = 28;                // 12 di nonce + 16 di autenticazione
+
+const b64u = b => {
+  let s = '';
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const daB64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const testo = s => new TextEncoder().encode(s);
+
+async function chiaveDa(grezza, password) {
+  let b = grezza;
+  if (password) {
+    const p = await crypto.subtle.importKey('raw', testo(password), 'PBKDF2', false, ['deriveBits']);
+    b = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: grezza, iterations: 600000 }, p, 256));
+  }
+  return crypto.subtle.importKey('raw', b, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+// Il nome del blocco viene autenticato: un host non puo' scambiare i pezzi tra loro.
+async function cifra(chiave, album, nome, dati) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const c = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: testo(album + '/' + nome) }, chiave, dati));
+  const r = new Uint8Array(12 + c.length);
+  r.set(iv); r.set(c, 12);
+  return r;
+}
+async function decifra(chiave, album, nome, b) {
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: b.subarray(0, 12), additionalData: testo(album + '/' + nome) }, chiave, b.subarray(12)));
+}
+
+// f = [prima meta', seconda meta', parita'], con al massimo un elemento mancante
+function ricomponi(f, lunghezza) {
+  const meta = Math.ceil(lunghezza / 2);
+  for (const x of f) if (x && x.length !== meta) throw new Error('frammento di lunghezza errata');
+  let [a, b, p] = f;
+  const xor = (x, y) => { const r = new Uint8Array(meta); for (let i = 0; i < meta; i++) r[i] = x[i] ^ y[i]; return r; };
+  if (!a) a = xor(b, p);
+  if (!b) b = xor(a, p);
+  const r = new Uint8Array(meta * 2);
+  r.set(a); r.set(b, meta);
+  return r.subarray(0, lunghezza);
+}
+
+function urlFrammento(archivio, nome, data, durata, firma) {
+  const [base, chiave, regione] = archivio;
+  if (!chiave) return `${base}/${nome}`;
+  const q = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${chiave}/${data.slice(0, 8)}/${regione}/s3/aws4_request`,
+    'X-Amz-Date': data, 'X-Amz-Expires': durata, 'X-Amz-SignedHeaders': 'host', 'X-Amz-Signature': firma,
+  };
+  return `${base}/${nome}?` + Object.entries(q).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+}
+
+function semaforo(n) {
+  const coda = []; let liberi = n;
+  return async f => {
+    if (liberi > 0) liberi--; else await new Promise(r => coda.push(r));
+    try { return await f(); } finally { const p = coda.shift(); if (p) p(); else liberi++; }
+  };
+}
+
+const peso = n => {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 1000 && i < 4) { n /= 1000; i++; }
+  return n.toLocaleString('it-IT', { maximumFractionDigits: i > 1 ? 1 : 0 }) + ' ' + u[i];
+};
+
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let L, chiave, M, attuale = -1, copertina = [];
+const guasti = {};
+const inRete = semaforo(4);
+const VISIBILI = /^(image\/(jpeg|png|webp|gif|avif)|video\/(mp4|webm|quicktime))$/;
+
+function leggiLink() {
+  const f = location.hash.slice(1);
+  if (f.startsWith('d.')) {
+    const [, a, k, p] = f.split('.');
+    return { diretto: true, a, k, p: p === 'p' };
+  }
+  if (f.startsWith('s.')) return JSON.parse(new TextDecoder().decode(daB64u(f.slice(2))));
+  throw 0;
+}
+async function scarica(url, tetto = 90000) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(tetto), referrerPolicy: 'no-referrer' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return new Uint8Array(await r.arrayBuffer());
+}
+async function insisti(f, volte = 3) {
+  for (let i = 1; ; i++) try { return await f(); }
+  catch (e) { if (i >= volte) throw e; await new Promise(r => setTimeout(r, 800 * i)); }
+}
+
+async function mappa() {
+  let dati = [];
+  if (L.diretto) dati = [() => insisti(() => scarica(`d/${L.a}/m`))];
+  else dati = L.m.map(([u, c, r, s]) => () => scarica(urlFrammento([u, c, r], L.a + '/m', L.t, L.e, s), 30000));
+  let arrivata = false;
+  for (const f of dati) {
+    let b;
+    try { b = await f(); } catch { continue; }
+    arrivata = true;
+    try { return JSON.parse(new TextDecoder().decode(await decifra(chiave, L.a, 'm', b))); } catch { }
+  }
+  throw new Error(arrivata ? 'chiave' : 'rete');
+}
+
+// Un blocco: bastano 2 frammenti su 3. Se un host manca o restituisce dati alterati si usa il terzo.
+const blocco = (n, lung) => inRete(() => insisti(async () => {
+  if (L.diretto) return decifra(chiave, L.a, n, await scarica(`d/${L.a}/${n}`));
+  const x = M.x, fr = [null, null, null], tot = lung + EXTRA;
+  const prendi = async i => {
+    const h = x.h[n][i];
+    if (h < 0) return;
+    try { fr[i] = await scarica(urlFrammento(x.a[h], `${L.a}/${n}.${i}`, x.t, x.e, x.f[n][i])); }
+    catch { guasti[h] = (guasti[h] || 0) + 1; }
+  };
+  const ordine = [0, 1, 2].sort((p, q) => (guasti[x.h[n][p]] || 0) - (guasti[x.h[n][q]] || 0));
+  await Promise.all(ordine.slice(0, 2).map(prendi));
+  const prova = async f => { try { return await decifra(chiave, L.a, n, ricomponi(f, tot)); } catch { return null; } };
+  if (fr.filter(Boolean).length === 2) { const r = await prova(fr); if (r) return r; }
+  await prendi(ordine[2]);
+  for (let via = 0; via < 3; via++) {
+    const f = fr.map((v, i) => i === via ? null : v);
+    if (f.filter(Boolean).length === 2) { const r = await prova(f); if (r) return r; }
+  }
+  throw new Error('frammenti insufficienti');
+}));
+
+const nBlocchi = f => Math.ceil(f.s / M.c);
+const lung = (f, i) => Math.min(M.c, f.s - i * M.c);
+async function originale(f, avanti) {
+  const parti = await Promise.all(Array.from({ length: nBlocchi(f) }, async (_, i) => {
+    const b = await blocco(f.b + i, lung(f, i));
+    avanti?.(b.length);
+    return new Blob([b]);  // il browser puo' spostarlo su disco
+  }));
+  return new File(parti, f.n, { type: f.t || 'application/octet-stream', lastModified: f.d });
+}
+
+function salvaFile(file) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 120000);
+}
+const touch = matchMedia('(pointer:coarse)').matches;
+
+// ---- Galleria
+function disegna() {
+  document.title = $('titolo').textContent = M.t;
+  const tot = M.f.reduce((s, f) => s + f.s, 0);
+  $('info').textContent = `${M.f.length} file, ${peso(tot)}` + (M.scade ? `. Disponibile fino al ${new Date(M.scade).toLocaleString('it-IT', { dateStyle: 'long', timeStyle: 'short' })}` : '');
+  M.f.forEach((f, i) => {
+    const d = document.createElement('div'); d.className = 'foto';
+    const b = document.createElement('button'); b.setAttribute('aria-label', 'Apri ' + f.n);
+    const s = document.createElement('span'); s.textContent = f.n; b.append(s);
+    b.onclick = () => apri(i);
+    const l = document.createElement('label'), c = document.createElement('input');
+    c.type = 'checkbox'; c.setAttribute('aria-label', 'Seleziona ' + f.n); c.onchange = conta;
+    l.append(c); d.append(b, l); $('griglia').append(d);
+  });
+  $('barra').hidden = false;
+  conta(); miniature();
+}
+async function miniature() {
+  await Promise.all(M.p.map(async ([n, l], k) => {
+    try {
+      const b = await blocco(n, l);
+      M.f.forEach((f, i) => {
+        if (!f.m || f.m[0] !== k) return;
+        const img = new Image(); img.alt = '';
+        img.onload = () => $('griglia').children[i].style.setProperty('--r', Math.min(2.4, Math.max(.6, img.naturalWidth / img.naturalHeight)));
+        img.src = copertina[i] = URL.createObjectURL(new Blob([b.slice(f.m[1], f.m[1] + f.m[2])], { type: 'image/jpeg' }));
+        $('griglia').children[i].firstChild.replaceChildren(img);
+      });
+    } catch { }
+  }));
+}
+const caselle = () => [...$('griglia').querySelectorAll('input')];
+const scelti = () => M.f.filter((_, i) => caselle()[i].checked);
+function conta() {
+  const s = scelti();
+  $('stato').textContent = s.length ? `${s.length} selezionati, ${peso(s.reduce((a, f) => a + f.s, 0))}` : 'Seleziona le foto da scaricare';
+  $('scarica').disabled = !s.length;
+  $('tutte').textContent = s.length === M.f.length ? 'Deseleziona' : 'Seleziona tutte';
+}
+$('tutte').onclick = () => { const v = scelti().length !== M.f.length; caselle().forEach(c => c.checked = v); conta(); };
+
+let pronti = null;
+$('scarica').onclick = async () => {
+  if (pronti) {  // secondo tocco: su telefono serve un gesto per aprire la condivisione
+    try { await navigator.share({ files: pronti }); } catch (e) { if (e.name !== 'AbortError') pronti.forEach(salvaFile); }
+    pronti = null; $('scarica').textContent = 'Scarica'; conta(); return;
+  }
+  const lista = scelti(), tot = lista.reduce((a, f) => a + f.s, 0) || 1;
+  let cartella = null;
+  if (window.showDirectoryPicker && !touch && lista.length > 1) {
+    try { cartella = await showDirectoryPicker({ mode: 'readwrite' }); } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const condividi = touch && tot < 200e6 && navigator.canShare?.({ files: [new File(['x'], 'x.jpg', { type: 'image/jpeg' })] });
+  const bar = document.createElement('progress'), riga = document.createElement('div');
+  bar.max = tot; bar.value = 0; $('stato').replaceChildren(riga, bar);
+  $('scarica').disabled = $('tutte').disabled = true;
+  addEventListener('beforeunload', trattieni);
+  const raccolti = [], falliti = [], usati = new Set();
+  for (const [i, f] of lista.entries()) {
+    riga.textContent = `${i + 1} di ${lista.length}: ${f.n}`;
+    try {
+      if (cartella) {
+        const nome = await nomeLibero(cartella, f.n, usati);
+        const w = await (await cartella.getFileHandle(nome, { create: true })).createWritable();
+        try {
+          // a gruppi di 4 blocchi: anche i video enormi non riempiono la memoria
+          for (let k = 0; k < nBlocchi(f); k += 4) {
+            const g = await Promise.all(Array.from({ length: Math.min(4, nBlocchi(f) - k) }, (_, j) => blocco(f.b + k + j, lung(f, k + j))));
+            for (const b of g) { await w.write(b); bar.value += b.length; }
+          }
+          await w.close();
+        } catch (e) { await w.abort().catch(() => { }); await cartella.removeEntry(nome).catch(() => { }); throw e; }
+      } else {
+        const file = await originale(f, n => bar.value += n);
+        if (condividi) raccolti.push(file); else { salvaFile(file); await new Promise(r => setTimeout(r, 400)); }
+      }
+    } catch { falliti.push(f.n); }
+  }
+  removeEventListener('beforeunload', trattieni);
+  $('scarica').disabled = $('tutte').disabled = false;
+  $('stato').textContent = falliti.length ? `Non riusciti: ${falliti.join(', ')}. Riprova più tardi.`
+    : `Fatto: ${lista.length} originali, integrità verificata.`;
+  if (raccolti.length) {
+    if (navigator.canShare({ files: raccolti })) { pronti = raccolti; $('scarica').textContent = 'Salva sul telefono'; }
+    else raccolti.forEach(salvaFile);
+  }
+};
+const trattieni = e => e.preventDefault();
+async function nomeLibero(dir, nome, usati) {
+  nome = nome.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').replace(/^[. ]+|[. ]+$/g, '') || 'file';
+  const p = nome.lastIndexOf('.'), base = p > 0 ? nome.slice(0, p) : nome, est = p > 0 ? nome.slice(p) : '';
+  for (let i = 0; ; i++) {
+    const n = i ? `${base} (${i})${est}` : nome;
+    if (usati.has(n.toLowerCase())) continue;
+    try { await dir.getFileHandle(n); } catch (e) { if (e.name === 'NotFoundError') { usati.add(n.toLowerCase()); return n; } }
+  }
+}
+
+// ---- Visore
+let giro = 0, fileAttuale = null, urlAttuale = null;
+async function apri(i) {
+  const mio = ++giro, f = M.f[i];
+  attuale = i; fileAttuale = null;
+  if (urlAttuale) { URL.revokeObjectURL(urlAttuale); urlAttuale = null; }
+  $('prec').disabled = i === 0; $('succ').disabled = i === M.f.length - 1;
+  $('vista').replaceChildren();
+  if (copertina[i]) { const im = new Image(); im.src = copertina[i]; im.alt = f.n; $('vista').append(im); }
+  if (!$('visore').open) $('visore').showModal();
+  if (!VISIBILI.test(f.t) || f.s > 100e6) {
+    $('didascalia').textContent = `${f.n}, ${peso(f.s)}. Anteprima non disponibile: scarica l’originale.`; return;
+  }
+  let n = 0;
+  $('didascalia').textContent = `${f.n}, ${peso(f.s)}`;
+  try {
+    const file = await originale(f, k => { n += k; if (mio === giro) $('didascalia').textContent = `${f.n}, ${peso(n)} di ${peso(f.s)}`; });
+    if (mio !== giro) return;
+    fileAttuale = file; urlAttuale = URL.createObjectURL(file);
+    const e = document.createElement(f.t.startsWith('video/') ? 'video' : 'img');
+    if (e.tagName === 'VIDEO') { e.controls = true; e.playsInline = true; } else e.alt = f.n;
+    e.src = urlAttuale; $('vista').replaceChildren(e);
+    $('didascalia').textContent = `${f.n}, ${peso(f.s)}`;
+  } catch { if (mio === giro) $('didascalia').textContent = `${f.n}: non riesco a scaricarla, riprova.`; }
+}
+$('salva1').onclick = async () => {
+  const f = M.f[attuale];
+  $('salva1').disabled = true;
+  try {
+    const file = fileAttuale || await originale(f);
+    if (touch && navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file] }); } catch (e) { if (e.name !== 'AbortError') salvaFile(file); }
+    } else salvaFile(file);
+  } catch { $('didascalia').textContent = `${f.n}: non riesco a scaricarla, riprova.`; }
+  $('salva1').disabled = false;
+};
+$('prec').onclick = () => attuale > 0 && apri(attuale - 1);
+$('succ').onclick = () => attuale < M.f.length - 1 && apri(attuale + 1);
+$('chiudi').onclick = () => $('visore').close();
+$('visore').onclose = () => { giro++; $('vista').replaceChildren(); };
+$('visore').onkeydown = e => { if (e.key === 'ArrowLeft') $('prec').click(); if (e.key === 'ArrowRight') $('succ').click(); };
+
+// ---- Avvio
+function guaio(t, d) { $('titolo').textContent = t; $('info').textContent = d; }
+async function parti(password) {
+  try {
+    chiave = await chiaveDa(daB64u(L.k), password);
+    M = await mappa();
+  } catch (e) {
+    if (e.message === 'chiave' && L.p) { $('fpass').hidden = false; $('info').textContent = 'Password errata, riprova.'; return; }
+    if (e.message === 'chiave') return guaio('Link incompleto', 'La chiave non corrisponde all’album. Copia di nuovo tutto il link.');
+    return guaio('Album non raggiungibile', L.diretto ? 'Il dispositivo di chi condivide potrebbe essere spento, oppure l’album è scaduto.' : 'L’album è scaduto o gli host non rispondono. Riprova tra poco.');
+  }
+  $('fpass').hidden = true;
+  disegna();
+}
+$('fpass').onsubmit = e => { e.preventDefault(); $('info').textContent = 'Verifico…'; parti($('pass').value); };
+addEventListener('hashchange', () => location.reload());
+(() => {
+  if (!crypto.subtle) return guaio('Connessione non sicura', 'Apri il link con https://');
+  try { L = leggiLink(); } catch { return guaio('Link incompleto', 'Manca la parte dopo il simbolo #. Copia di nuovo tutto il link.'); }
+  if (L.p) { guaio('Album protetto', 'Chi te lo ha inviato ti ha dato una password.'); $('fpass').hidden = false; $('pass').focus(); }
+  else parti('');
+})();
+</script>
+</body>
+</html>

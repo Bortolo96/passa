@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b4a3f">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Passa</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icona-192.png">
+<link rel="apple-touch-icon" href="icona-192.png">
+<style>
+:root{--verde:#0b4a3f;--fondo2:#0f5b4d;--chiaro:#eef5f1;--tenue:#a9cdc1;--giallo:#ffc247;--nero:#0c211c;--err:#ffb4a1}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html{background:var(--verde)}
+body{margin:0 auto;min-height:100dvh;max-width:560px;padding:calc(18px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));display:flex;flex-direction:column;background:var(--verde);color:var(--chiaro);font:17px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{display:flex;align-items:center;gap:10px;margin-bottom:26px}
+header svg{width:30px;height:30px}
+header b{font-size:1.25rem;letter-spacing:-.02em;margin-right:auto}
+#pillola{display:flex;align-items:center;gap:8px;font-size:.9rem;color:var(--tenue)}
+#pillola::before{content:"";width:9px;height:9px;border-radius:50%;background:var(--giallo)}
+.si #pillola{color:var(--chiaro)}
+.si #pillola::before{background:#6fe3a8}
+h1{font-size:clamp(2rem,9.5vw,2.9rem);line-height:1.02;letter-spacing:-.035em;font-weight:750;margin:0 0 12px;text-wrap:balance}
+p{margin:0 0 18px;color:var(--tenue)}
+#qr{background:#fff;border-radius:18px;padding:10px;width:min(100%,300px,42dvh);margin:6px auto 20px}
+#qr svg{display:block;width:100%}
+button,.scegli{font:inherit;font-weight:650;border:0;border-radius:14px;padding:16px 20px;cursor:pointer;display:block;width:100%;text-align:center;background:var(--fondo2);color:var(--chiaro)}
+button:active,.scegli:active{transform:scale(.985)}
+.scegli{background:var(--giallo);color:var(--nero);font-size:1.15rem;margin:0 0 10px;position:relative}
+.si .scegli{padding:34px 20px;font-size:1.35rem;border-radius:20px}
+.scegli input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer}
+:focus-visible,.scegli:focus-within{outline:3px solid #fff;outline-offset:3px}
+#lista{list-style:none;margin:18px 0;padding:0}
+#lista li{padding:13px 0;border-top:1px solid #ffffff24;display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:2px 12px;align-items:center}
+#lista svg{width:20px;height:20px;stroke:var(--tenue)}
+#lista li.e svg{stroke:var(--giallo)}
+.n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:550}
+.d{grid-column:2;font-size:.88rem;color:var(--tenue);font-variant-numeric:tabular-nums}
+#lista button{grid-row:1/3;grid-column:3;padding:9px 14px;width:auto;font-size:.95rem;border-radius:10px}
+.barra{grid-column:2/4;height:5px;border-radius:3px;background:#ffffff26;overflow:hidden;margin-top:5px}
+.barra i{display:block;height:100%;background:var(--giallo);transform-origin:left;transform:scaleX(0)}
+#salva{background:var(--chiaro);color:var(--nero);position:sticky;bottom:calc(14px + env(safe-area-inset-bottom));box-shadow:0 8px 28px #0007}
+#nota{margin-top:auto;padding-top:22px;font-size:.88rem;margin-bottom:0}
+.errore{color:var(--err)}
+@media(prefers-reduced-motion:no-preference){.barra i{transition:transform .25s linear}}
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 256 256" aria-hidden="true"><path fill="#eef5f1" d="M20 36h130l-42 184H20z"/><path fill="#ffc247" d="M164 36h72v92h-93z"/><path fill="#5fc0a4" d="M140 142h96v78H122z"/></svg>
+  <b>Passa</b><span id="pillola" role="status">In attesa</span>
+</header>
+<h1 id="titolo"></h1>
+<p id="testo"></p>
+<div id="qr" role="img" aria-label="Codice QR per collegare l’altro telefono"></div>
+<label class="scegli"><span id="etichetta">Scegli i file</span><input type="file" id="file" multiple></label>
+<button id="link">Manda il link</button>
+<ul id="lista"></ul>
+<button id="salva" hidden></button>
+<p id="nota"></p>
+<script>
+// Cifratura e ricomposizione, usate sia da chi invia sia da chi riceve.
+'use strict';
+const PEZZO = 4 * 1024 * 1024;   // byte in chiaro per blocco
+const EXTRA = 28;                // 12 di nonce + 16 di autenticazione
+
+const b64u = b => {
+  let s = '';
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode(...b.subarray(i, i + 8192));
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const daB64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const testo = s => new TextEncoder().encode(s);
+
+async function chiaveDa(grezza, password) {
+  let b = grezza;
+  if (password) {
+    const p = await crypto.subtle.importKey('raw', testo(password), 'PBKDF2', false, ['deriveBits']);
+    b = new Uint8Array(await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: grezza, iterations: 600000 }, p, 256));
+  }
+  return crypto.subtle.importKey('raw', b, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+// Il nome del blocco viene autenticato: un host non puo' scambiare i pezzi tra loro.
+async function cifra(chiave, album, nome, dati) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const c = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: testo(album + '/' + nome) }, chiave, dati));
+  const r = new Uint8Array(12 + c.length);
+  r.set(iv); r.set(c, 12);
+  return r;
+}
+async function decifra(chiave, album, nome, b) {
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: b.subarray(0, 12), additionalData: testo(album + '/' + nome) }, chiave, b.subarray(12)));
+}
+
+// f = [prima meta', seconda meta', parita'], con al massimo un elemento mancante
+function ricomponi(f, lunghezza) {
+  const meta = Math.ceil(lunghezza / 2);
+  for (const x of f) if (x && x.length !== meta) throw new Error('frammento di lunghezza errata');
+  let [a, b, p] = f;
+  const xor = (x, y) => { const r = new Uint8Array(meta); for (let i = 0; i < meta; i++) r[i] = x[i] ^ y[i]; return r; };
+  if (!a) a = xor(b, p);
+  if (!b) b = xor(a, p);
+  const r = new Uint8Array(meta * 2);
+  r.set(a); r.set(b, meta);
+  return r.subarray(0, lunghezza);
+}
+
+function urlFrammento(archivio, nome, data, durata, firma) {
+  const [base, chiave, regione] = archivio;
+  if (!chiave) return `${base}/${nome}`;
+  const q = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${chiave}/${data.slice(0, 8)}/${regione}/s3/aws4_request`,
+    'X-Amz-Date': data, 'X-Amz-Expires': durata, 'X-Amz-SignedHeaders': 'host', 'X-Amz-Signature': firma,
+  };
+  return `${base}/${nome}?` + Object.entries(q).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+}
+
+function semaforo(n) {
+  const coda = []; let liberi = n;
+  return async f => {
+    if (liberi > 0) liberi--; else await new Promise(r => coda.push(r));
+    try { return await f(); } finally { const p = coda.shift(); if (p) p(); else liberi++; }
+  };
+}
+
+const peso = n => {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 1000 && i < 4) { n /= 1000; i++; }
+  return n.toLocaleString('it-IT', { maximumFractionDigits: i > 1 ? 1 : 0 }) + ' ' + u[i];
+};
+
+// Codici QR (stessa logica di qr.py): versioni 1-5, correzione L, fino a 106 byte.
+'use strict';
+const QR = (() => {
+  const DATI = [0, 19, 34, 55, 80, 108], CORR = [0, 7, 10, 15, 20, 26];
+  const M = [(r, c) => (r + c) % 2, r => r % 2, (r, c) => c % 3, (r, c) => (r + c) % 3,
+    (r, c) => ((r >> 1) + Math.floor(c / 3)) % 2, (r, c) => r * c % 2 + r * c % 3,
+    (r, c) => (r * c % 2 + r * c % 3) % 2, (r, c) => ((r + c) % 2 + r * c % 3) % 2];
+  const per = (a, b) => { let r = 0; while (b) { if (b & 1) r ^= a; a <<= 1; if (a & 256) a ^= 0x11D; b >>= 1; } return r; };
+  const bin = (x, n) => x.toString(2).padStart(n, '0');
+  function correzione(dati, n) {
+    let g = [1], rad = 1;
+    for (let i = 0; i < n; i++) { const p = [...g, 0], q = [0, ...g]; g = p.map((a, j) => a ^ per(q[j], rad)); rad = per(rad, 2); }
+    const r = [...dati, ...Array(n).fill(0)];
+    for (let i = 0; i < dati.length; i++) { const k = r[i]; g.forEach((x, j) => { r[i + j] ^= per(x, k); }); }
+    return r.slice(dati.length);
+  }
+  function penalita(m) {
+    const n = m.length; let p = 0;
+    for (const gr of [m, m.map((_, c) => m.map(r => r[c]))]) for (const riga of gr) {
+      const s = riga.join('') + 'x'; let k = 1;
+      for (let i = 0; i < n; i++) if (s[i] === s[i + 1]) k++; else { if (k >= 5) p += k - 2; k = 1; }
+      for (let i = 0; i < n - 10; i++) if (['10111010000', '00001011101'].includes(s.slice(i, i + 11))) p += 40;
+    }
+    for (let r = 0; r < n - 1; r++) for (let c = 0; c < n - 1; c++) if (m[r][c] === m[r][c + 1] && m[r][c] === m[r + 1][c] && m[r][c] === m[r + 1][c + 1]) p += 3;
+    return p + Math.floor(Math.abs(m.flat().reduce((a, b) => a + b, 0) * 100 / n / n - 50) / 5) * 10;
+  }
+  function matrice(t) {
+    const g = [...new TextEncoder().encode(t)];
+    let b = '0100' + bin(g.length, 8) + g.map(x => bin(x, 8)).join('');
+    const v = [1, 2, 3, 4, 5].find(v => b.length <= DATI[v] * 8);
+    if (!v) throw new Error('testo troppo lungo');
+    b += '0'.repeat(Math.min(4, DATI[v] * 8 - b.length)); b += '0'.repeat((8 - b.length % 8) % 8);
+    let cw = b.match(/.{8}/g).map(x => parseInt(x, 2));
+    for (let i = 0; cw.length < DATI[v]; i++) cw.push([236, 17][i % 2]);
+    cw = cw.concat(correzione(cw, CORR[v]));
+    const flusso = cw.map(x => bin(x, 8)).join(''), n = 17 + 4 * v;
+    const m = Array.from({ length: n }, () => Array(n).fill(null));
+    for (const [a, z] of [[0, 0], [0, n - 7], [n - 7, 0]]) for (let r = -1; r < 8; r++) for (let c = -1; c < 8; c++)
+      if (m[a + r] && z + c >= 0 && z + c < n) m[a + r][z + c] = Math.max(Math.abs(r - 3), Math.abs(c - 3)) % 4 === 2 || Math.max(Math.abs(r - 3), Math.abs(c - 3)) === 4 ? 0 : 1;
+    if (v > 1) for (let r = -2; r < 3; r++) for (let c = -2; c < 3; c++) m[n - 7 + r][n - 7 + c] = +(Math.max(Math.abs(r), Math.abs(c)) !== 1);
+    for (let i = 8; i < n - 8; i++) m[6][i] = m[i][6] = (i + 1) % 2;
+    const fa = [], fb = [];
+    for (let i = 0; i < 6; i++) fa.push([8, i]);
+    fa.push([8, 7], [8, 8], [7, 8]); for (let i = 5; i >= 0; i--) fa.push([i, 8]);
+    for (let i = 0; i < 7; i++) fb.push([n - 1 - i, 8]); for (let i = 0; i < 8; i++) fb.push([8, n - 8 + i]);
+    for (const [r, c] of [...fa, ...fb]) m[r][c] = 0;
+    m[n - 8][8] = 1;
+    const libere = []; let su = true;
+    for (let c = n - 1; c > 0; c -= 2) {
+      if (c === 6) c--;
+      for (let i = 0; i < n; i++) { const r = su ? n - 1 - i : i; for (const x of [c, c - 1]) if (m[r][x] === null) libere.push([r, x]); }
+      su = !su;
+    }
+    let migliore = null, minimo = Infinity;
+    for (let k = 0; k < 8; k++) {
+      const q = m.map(r => [...r]);
+      libere.forEach(([r, c], i) => { q[r][c] = +(flusso[i] === '1') ^ +(M[k](r, c) === 0); });
+      const f = (8 | k) << 10; let e = f;
+      for (let i = 14; i > 9; i--) if (e >> i & 1) e ^= 0x537 << (i - 10);
+      const bit = bin((f | e) ^ 0x5412, 15);
+      for (const posti of [fa, fb]) posti.forEach(([r, c], i) => { q[r][c] = +bit[i]; });
+      const p = penalita(q);
+      if (p < minimo) { minimo = p; migliore = q; }
+    }
+    return migliore;
+  }
+  function svg(t) {
+    const m = matrice(t), n = m.length + 4, s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    s.setAttribute('viewBox', `0 0 ${n} ${n}`); s.setAttribute('shape-rendering', 'crispEdges');
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', m.flatMap((r, y) => r.map((x, c) => x ? `M${c + 2} ${y + 2}h1v1h-1z` : '')).join(''));
+    s.append(p); return s;
+  }
+  return { matrice, svg };
+})();
+
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+// Servono solo a far incontrare i due telefoni: ricevono messaggi cifrati, mai i file.
+const RELE = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+const ICE = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+const caso = n => b64u(crypto.getRandomValues(new Uint8Array(n)));
+const attendi = ms => new Promise(r => setTimeout(r, ms));
+
+// ---- Stanza: il segreto sta dopo #, quindi non arriva al sito che ospita la pagina
+let segreto = /^#[\w-]{22}$/.test(location.hash) ? location.hash.slice(1) : '';
+const ospite = !!segreto && sessionStorage.creata !== segreto;
+if (!segreto) { segreto = caso(16); sessionStorage.creata = segreto; history.replaceState(null, '', '#' + segreto); }
+const io = sessionStorage.io ||= caso(9);
+const indirizzo = location.href.split('#')[0] + '#' + segreto;
+let canale, chiave;
+
+// ---- MQTT ridotto all'osso
+class Rele {
+  constructor(url) { this.url = url; this.pronto = false; this.apri(); }
+  apri() {
+    if (this.ws && this.ws.readyState < 2) return;
+    let resto = new Uint8Array(0);
+    const ws = this.ws = new WebSocket(this.url, 'mqtt'); ws.binaryType = 'arraybuffer';
+    const s = t => { const b = testo(t); return [b.length >> 8, b.length & 255, ...b]; };
+    ws.onopen = () => this.scrivi(0x10, [...s('MQTT'), 4, 2, 0, 60, ...s('p' + caso(12))]);
+    ws.onmessage = e => {
+      const n = new Uint8Array(e.data), b = new Uint8Array(resto.length + n.length); b.set(resto); b.set(n, resto.length);
+      let i = 0;
+      while (i < b.length) {
+        let l = 0, k = i + 1, m = 0, x;
+        do { x = b[k++]; if (x === undefined) break; l |= (x & 127) << m; m += 7; } while (x & 128);
+        if (x === undefined || k + l > b.length) break;
+        const tipo = b[i] >> 4, c = b.subarray(k, k + l);
+        if (tipo === 2 && c[1] === 0) this.scrivi(0x82, [0, 1, ...s(canale), 0]);
+        if (tipo === 9) { this.pronto = true; saluta(); }
+        if (tipo === 3) arrivato(c.slice(2 + (c[0] << 8 | c[1])));
+        i = k + l;
+      }
+      resto = b.slice(i);
+    };
+    ws.onclose = () => { this.pronto = false; clearInterval(this.battito); setTimeout(() => this.apri(), 3000); };
+    clearInterval(this.battito);
+    this.battito = setInterval(() => this.pronto && this.scrivi(0xC0, []), 30000);
+  }
+  scrivi(tipo, corpo) {
+    if (this.ws.readyState !== 1) return;
+    const l = []; let n = corpo.length;
+    do { l.push(n % 128 | (n > 127 ? 128 : 0)); n = n >> 7; } while (n);
+    this.ws.send(new Uint8Array([tipo, ...l, ...corpo]));
+  }
+  pubblica(dati) { const t = testo(canale); if (this.pronto) this.scrivi(0x30, [0, t.length, ...t, ...dati]); }
+}
+let rele = [];
+const visti = new Set();
+async function manda(m) {
+  const b = await cifra(chiave, canale, 's', testo(JSON.stringify({ ...m, da: io, id: caso(6) })));
+  rele.forEach(r => r.pubblica(b));
+}
+
+// ---- Incontro e connessione diretta
+let pc = null, ch = null, sid = '', nato = 0, altro = '', pronto = false, occupato = 0, cercoDa = Date.now();
+const saluta = () => { if (!pronto) manda({ q: 'ciao' }); };
+async function arrivato(b) {
+  let m;
+  try { m = JSON.parse(new TextDecoder().decode(await decifra(chiave, canale, 's', b))); } catch { return; }
+  if (m.da === io || visti.has(m.id) || (m.a && m.a !== io)) return;
+  visti.add(m.id);
+  if (m.q === 'occupato') { occupato = occupato || Date.now(); return mostra(); }
+  if (pronto && m.da !== altro) { if (m.q === 'ciao') manda({ q: 'occupato', a: m.da }); return; }
+  if (m.q === 'ciao') {
+    if (pronto) perso(ch);  // l'altro ha ricaricato la pagina
+    if (io > m.da && (!pc || Date.now() - nato > 12000)) offri(m.da);
+  } else if (m.q === 'offerta' && io < m.da && m.s !== sid) {
+    const p = nuova(m.s, m.da);
+    p.ondatachannel = e => aggancia(e.channel, p);
+    await p.setRemoteDescription({ type: 'offer', sdp: m.sdp });
+    await p.setLocalDescription(await p.createAnswer());
+    await raccolti(p);
+    if (p === pc) manda({ q: 'risposta', a: m.da, s: m.s, sdp: p.localDescription.sdp });
+  } else if (m.q === 'risposta' && pc && m.s === sid && pc.signalingState === 'have-local-offer') {
+    pc.setRemoteDescription({ type: 'answer', sdp: m.sdp }).catch(() => { });
+  }
+}
+async function offri(a) {
+  const p = nuova(caso(6), a);
+  aggancia(p.createDataChannel('file'), p);
+  await p.setLocalDescription(await p.createOffer());
+  await raccolti(p);
+  if (p === pc) manda({ q: 'offerta', a, s: sid, sdp: p.localDescription.sdp });
+}
+function nuova(s, a) {
+  pc?.close();
+  const p = pc = new RTCPeerConnection({ iceServers: ICE });
+  sid = s; altro = a; nato = Date.now();
+  p.onconnectionstatechange = () => {
+    if (p !== pc) return;
+    if (p.connectionState === 'failed') perso(ch);
+    if (p.connectionState === 'disconnected') setTimeout(() => p === pc && p.connectionState === 'disconnected' && perso(ch), 6000);
+  };
+  return p;
+}
+const raccolti = p => p.iceGatheringState === 'complete' ? 0 : Promise.race([attendi(2500),
+  new Promise(r => p.addEventListener('icegatheringstatechange', () => p.iceGatheringState === 'complete' && r()))]);
+function aggancia(c, p) {
+  c.binaryType = 'arraybuffer'; c.bufferedAmountLowThreshold = 2 << 20;
+  c.onopen = () => {
+    if (p !== pc) return;
+    ch = c; pronto = true; occupato = 0; corrente = null;
+    c.send(JSON.stringify({ t: 'ciao', ho: Object.fromEntries([...entrati.values()].map(f => [f.id, f.file ? -1 : f.byte])) }));
+    mostra();
+  };
+  c.onmessage = e => { if (c === ch) ricevi(e.data, c); };
+  c.onclose = () => c === ch && perso(c);
+}
+function perso(c) {
+  if (c !== ch) return;
+  ch = null; pronto = false; cercoDa = Date.now();
+  const p = pc; pc = null; sid = ''; p?.close();
+  mostra(); saluta();
+}
+
+// ---- Trasferimento
+const PEZZETTO = 64 * 1024;
+const usciti = [], entrati = new Map();
+let corrente = null, inInvio = false, sveglia = null;
+const scarico = c => new Promise((ok, no) => {
+  const via = () => { c.removeEventListener('bufferedamountlow', a); c.removeEventListener('close', b); };
+  const a = () => { via(); ok(); }, b = () => { via(); no(new Error('chiuso')); };
+  c.addEventListener('bufferedamountlow', a); c.addEventListener('close', b);
+});
+async function spedisci() {
+  const c = ch;
+  if (inInvio || !pronto) return;
+  inInvio = true;
+  try {
+    for (let f; c === ch && (f = usciti.find(x => !x.ok && !x.inviato && !x.guasto));) {
+      c.send(JSON.stringify({ t: 'f', id: f.id, n: f.nome, y: f.file.type, s: f.dim, d: f.file.lastModified, da: f.fatti }));
+      for (let p = f.fatti; p < f.dim;) {
+        let b;
+        try { b = await f.file.slice(p, p + (2 << 20)).arrayBuffer(); }
+        catch { f.guasto = true; if (c === ch) c.send(JSON.stringify({ t: 'annulla', id: f.id })); break; }
+        for (let o = 0; o < b.byteLength; o += PEZZETTO) {
+          if (c.bufferedAmount > 8 << 20) await scarico(c);
+          if (c !== ch) throw new Error('chiuso');
+          c.send(new Uint8Array(b, o, Math.min(PEZZETTO, b.byteLength - o)));
+        }
+        p += b.byteLength;
+        if (c !== ch) throw new Error('chiuso');
+        f.fatti = p;
+      }
+      if (!f.guasto) { c.send(JSON.stringify({ t: 'fine', id: f.id })); f.inviato = true; }
+    }
+  } catch { /* alla riconnessione si riprende dal punto raggiunto */ }
+  inInvio = false;
+  if (pronto && ch !== c) spedisci();
+}
+function ricevi(d, c) {
+  if (typeof d !== 'string') {
+    const f = corrente; if (!f) return;
+    f.pezzi.push(d); f.byte += d.byteLength; f.sciolti += d.byteLength;
+    if (f.sciolti > 16 << 20) compatta(f);  // i Blob possono stare su disco, gli ArrayBuffer no
+    return;
+  }
+  const m = JSON.parse(d);
+  if (m.t === 'ciao') {
+    for (const f of usciti) if (!f.ok) { const h = m.ho[f.id] ?? 0; f.inviato = false; if (h < 0) f.ok = true; else f.fatti = h; }
+    spedisci();
+  } else if (m.t === 'f') {
+    let f = entrati.get(m.id);
+    if (!f || f.byte !== m.da) entrati.set(m.id, f = { id: m.id, nome: String(m.n).slice(0, 200), tipo: String(m.y), dim: m.s, data: m.d, byte: 0, pezzi: [], sciolti: 0 });
+    corrente = f;
+  } else if (m.t === 'fine') {
+    const f = entrati.get(m.id); corrente = null;
+    if (!f || f.byte !== f.dim) return perso(c);
+    f.file = new File(f.pezzi, f.nome, { type: f.tipo, lastModified: f.data }); f.pezzi = [];
+    c.send(JSON.stringify({ t: 'ok', id: f.id }));
+  } else if (m.t === 'ok') { const f = usciti.find(x => x.id === m.id); if (f) f.ok = true; }
+  else if (m.t === 'annulla') { entrati.delete(m.id); corrente = null; }
+  mostra();
+}
+function compatta(f) { f.pezzi = [new Blob(f.pezzi)]; f.sciolti = 0; }
+
+$('file').onchange = () => {
+  for (const f of $('file').files) usciti.push({ id: caso(6), file: f, nome: f.name, dim: f.size, fatti: 0 });
+  $('file').value = ''; mostra(); spedisci();
+};
+
+// ---- Salvataggio
+const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+async function salva(lista) {
+  const file = lista.map(f => f.file);
+  if (iOS && navigator.canShare?.({ files: file })) {  // su iPhone porta a "Salva nelle foto"
+    try { await navigator.share({ files: file }); } catch (e) { if (e.name === 'AbortError') return; }
+  } else for (const f of file) {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 120000); await attendi(350);
+  }
+  lista.forEach(f => f.salvato = true); mostra();
+}
+$('salva').onclick = () => salva([...entrati.values()].filter(f => f.file && !f.salvato));
+$('link').onclick = async () => {
+  try { if (navigator.share) await navigator.share({ title: 'Passa', url: indirizzo }); else { await navigator.clipboard.writeText(indirizzo); $('link').textContent = 'Link copiato'; setTimeout(() => $('link').textContent = 'Manda il link', 1800); } } catch { }
+};
+
+// ---- Interfaccia
+const SU = 'M12 20V5M5 11l7-7 7 7', GIU = 'M12 4v15M5 13l7 7 7-7', righe = new Map();
+function riga(f, entra) {
+  let r = righe.get(f.id);
+  if (!r) {
+    const li = document.createElement('li'); li.className = entra ? 'e' : '';
+    li.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="${entra ? 'Ricevuto' : 'Inviato'}"><path d="${entra ? GIU : SU}"/></svg><span class="n"></span><button hidden>Salva</button><span class="d"></span><span class="barra"><i></i></span>`;
+    r = { li, d: li.querySelector('.d'), b: li.querySelector('button'), barra: li.querySelector('.barra') };
+    li.querySelector('.n').textContent = f.nome; r.b.onclick = () => salva([entrati.get(f.id)]);
+    righe.set(f.id, r); $('lista').prepend(li);
+  }
+  const fatti = entra ? f.byte : f.fatti, finito = entra ? !!f.file : f.ok;
+  r.barra.hidden = finito || !fatti; r.barra.firstChild.style.transform = `scaleX(${f.dim ? fatti / f.dim : 1})`;
+  r.b.hidden = !(entra && f.file && !f.salvato);
+  r.d.textContent = f.guasto ? 'Non riesco a leggere il file' : finito ? peso(f.dim) + (entra ? (f.salvato ? ', salvato' : ', ricevuto') : ', consegnato')
+    : fatti ? `${peso(fatti)} di ${peso(f.dim)}` : `${peso(f.dim)}, in coda`;
+}
+let ultimi = [0, performance.now()], vel = 0;
+function mostra() {
+  for (const f of usciti) riga(f, false);
+  for (const f of entrati.values()) riga(f, true);
+  for (const [id, r] of righe) if (!entrati.has(id) && !usciti.some(f => f.id === id)) { r.li.remove(); righe.delete(id); }
+  const attivi = [...usciti.filter(f => !f.ok && !f.guasto), ...[...entrati.values()].filter(f => !f.file)];
+  document.body.classList.toggle('si', pronto);
+  const qui = !pronto && !ospite && !righe.size;
+  $('qr').hidden = $('link').hidden = pronto || ospite;
+  $('pillola').textContent = pronto ? (attivi.length && vel > 1e4 ? peso(vel) + '/s' : 'Collegati') : navigator.onLine ? 'In attesa' : 'Senza rete';
+  const tardi = Date.now() - cercoDa > 25000;
+  $('titolo').textContent = pronto ? (attivi.length ? 'Trasferimento in corso' : 'Siete collegati') : ospite ? 'Mi collego…' : qui ? 'Inquadra con l’altro telefono' : 'In attesa dell’altro telefono';
+  $('testo').className = !pronto && (occupato || (ospite && tardi)) ? 'errore' : '';
+  $('testo').textContent = pronto ? 'Scegliete i file da uno qualsiasi dei due.'
+    : occupato && Date.now() - occupato < 15000 ? 'Questo collegamento è già usato da un altro dispositivo.'
+    : ospite ? (tardi ? 'Non trovo l’altro telefono. Tieni aperta la pagina su entrambi e, se puoi, usa lo stesso Wi-Fi.' : 'Tieni aperta la pagina anche sull’altro telefono.')
+    : 'Basta la fotocamera: si apre questa pagina e i due telefoni si collegano.';
+  $('etichetta').textContent = pronto ? 'Scegli i file' : 'Prepara i file da inviare';
+  const da = [...entrati.values()].filter(f => f.file && !f.salvato);
+  $('salva').hidden = da.length < 2; $('salva').textContent = `Salva tutti (${da.length})`;
+  $('nota').textContent = attivi.length && pronto ? 'Tieni lo schermo acceso su entrambi fino alla fine.' : 'I file passano direttamente da un telefono all’altro, cifrati. Nessun server li riceve.';
+  veglia(pronto && attivi.length > 0);
+}
+let chiedo = false;
+async function veglia(si) {
+  if (!navigator.wakeLock || chiedo) return;
+  if (si && (!sveglia || sveglia.released) && document.visibilityState === 'visible') { chiedo = true; sveglia = await navigator.wakeLock.request('screen').catch(() => null); chiedo = false; }
+  else if (!si && sveglia) { sveglia.release().catch(() => { }); sveglia = null; }
+}
+setInterval(() => {
+  const t = performance.now(), n = usciti.reduce((s, f) => s + f.fatti, 0) + [...entrati.values()].reduce((s, f) => s + f.byte, 0);
+  vel = vel * .5 + Math.max(0, n - ultimi[0]) / (t - ultimi[1]) * 500; ultimi = [n, t]; mostra();
+}, 500);
+setInterval(saluta, 2000);
+addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { rele.forEach(r => r.apri()); saluta(); } });
+addEventListener('beforeunload', e => { if ([...entrati.values()].some(f => !f.salvato) || usciti.some(f => !f.ok && f.fatti)) e.preventDefault(); });
+addEventListener('pagehide', () => pc?.close());
+addEventListener('hashchange', () => location.reload());
+
+(async () => {
+  if (!crypto.subtle || !window.RTCPeerConnection) { $('titolo').textContent = 'Browser non compatibile'; $('testo').textContent = 'Apri la pagina con https:// in Chrome, Safari, Edge o Firefox aggiornati.'; return; }
+  const h = async t => new Uint8Array(await crypto.subtle.digest('SHA-256', testo(t + segreto)));
+  canale = 'passa/' + b64u((await h('canale')).slice(0, 16));
+  chiave = await crypto.subtle.importKey('raw', await h('chiave'), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  try { $('qr').append(QR.svg(indirizzo)); } catch { $('qr').textContent = indirizzo; }
+  rele = RELE.map(u => new Rele(u));
+  mostra();
+  if (location.protocol === 'https:') navigator.serviceWorker?.register('sw.js').catch(() => { });
+})();
+</script>
+</body>
+</html>
